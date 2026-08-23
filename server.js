@@ -4,36 +4,57 @@ const WebSocket = require('ws');
 const cors = require('cors');
 
 const app = express();
-const configuredOrigins = (process.env.CORS_ALLOWLIST || process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
-  .split(',').map(origin => origin.trim()).filter(Boolean);
-app.use(cors({
-  origin(origin, callback) {
-    // Non-browser clients and same-origin requests do not send Origin.
-    if (!origin || configuredOrigins.includes(origin)) return callback(null, true);
-    return callback(null, false);
-  },
-  methods: ['GET', 'HEAD', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-  credentials: false,
-}));
+const configuredOrigins = (
+  process.env.CORS_ALLOWLIST ||
+  process.env.CORS_ORIGINS ||
+  'http://localhost:5173,http://127.0.0.1:5173'
+)
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Non-browser clients and same-origin requests do not send Origin.
+      if (!origin || configuredOrigins.includes(origin))
+        return callback(null, true);
+      return callback(null, false);
+    },
+    methods: ['GET', 'HEAD', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    credentials: false,
+  }),
+);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
-  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
-  if (req.secure || req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader(
+    'Permissions-Policy',
+    'camera=(self), microphone=(self), geolocation=()',
+  );
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; frame-ancestors 'none'",
+  );
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https')
+    res.setHeader(
+      'Strict-Transport-Security',
+      'max-age=31536000; includeSubDomains',
+    );
   next();
 });
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
-const SIGNALING_HEARTBEAT_MS = Number(process.env.SIGNALING_HEARTBEAT_MS) || 25000;
+const SIGNALING_HEARTBEAT_MS =
+  Number(process.env.SIGNALING_HEARTBEAT_MS) || 25000;
 
 // Ephemeral signaling for two-person P2P rooms. Nothing is persisted.
 const rooms = new Map();
 const ROOM_ID_PATTERN = /^[A-Z0-9]{3,8}$/;
-const PEER_RECONNECT_GRACE_MS = Number(process.env.PEER_RECONNECT_GRACE_MS) || 30000;
+const PEER_RECONNECT_GRACE_MS =
+  Number(process.env.PEER_RECONNECT_GRACE_MS) || 30000;
 
 const send = (ws, data) => {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
@@ -80,13 +101,14 @@ wss.on('connection', (ws) => {
     }
 
     if (data.type === 'join-room') {
-      const roomId = typeof data.roomId === 'string' ? data.roomId.trim().toUpperCase() : '';
+      const roomId =
+        typeof data.roomId === 'string' ? data.roomId.trim().toUpperCase() : '';
       const clientId = typeof data.clientId === 'string' ? data.clientId : '';
       if (!ROOM_ID_PATTERN.test(roomId) || !clientId) {
         send(ws, { type: 'room-error', message: 'Invalid room code.' });
         return;
       }
-      
+
       if (ws.roomId && ws.roomId !== roomId) leaveRoom(ws);
 
       const room = rooms.get(roomId) || new Set();
@@ -115,20 +137,24 @@ wss.on('connection', (ws) => {
       ws.clientId = clientId;
       room.add(ws);
       rooms.set(roomId, room);
-      
+
       console.log(`Client joined room ${roomId}. Total in room: ${room.size}`);
       send(ws, { type: 'room-joined', participantCount: room.size });
-      
+
       // A quick signaling reconnect should not tear down healthy peer media. If the
       // media path also failed, the existing peer will start a fresh negotiation.
       if (room.size === 2) {
         for (const client of room) {
           if (client !== ws) {
-            send(client, { type: replacedDisconnectedClient ? 'peer-reconnected' : 'peer-joined' });
+            send(client, {
+              type: replacedDisconnectedClient
+                ? 'peer-reconnected'
+                : 'peer-joined',
+            });
           }
         }
       }
-      
+
       return;
     }
 
