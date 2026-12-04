@@ -1,7 +1,16 @@
+const path = require('node:path');
 const express = require('express');
 const http = require('http');
 const WebSocket = require('ws');
 const cors = require('cors');
+const {
+  DEFAULT_STUN_ICE_SERVERS,
+  loadLocalEnvFile,
+  createTurnCredentialService,
+} = require('./turnCredentials');
+
+loadLocalEnvFile(path.join(__dirname, '.env'));
+const turnCredentialService = createTurnCredentialService();
 
 const app = express();
 const configuredOrigins = (
@@ -46,6 +55,18 @@ app.use((req, res, next) => {
   next();
 });
 const server = http.createServer(app);
+app.get('/health', (req, res) => {
+  void req;
+  res
+    .status(200)
+    .json({ ok: true, rooms: rooms.size, clients: wss.clients.size });
+});
+app.get('/ice-servers', async (req, res) => {
+  void req;
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await turnCredentialService.getIceServers();
+  res.status(200).json({ iceServers: result.iceServers });
+});
 const wss = new WebSocket.Server({ server });
 const SIGNALING_HEARTBEAT_MS =
   Number(process.env.SIGNALING_HEARTBEAT_MS) || 25000;
@@ -60,7 +81,7 @@ const send = (ws, data) => {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
 };
 
-const leaveRoom = (ws, notifyPeer = true) => {
+const leaveRoom = (ws, notifyPeer = true, explicit = false) => {
   if (!ws.roomId) return;
 
   if (ws.disconnectTimer) {
@@ -69,6 +90,7 @@ const leaveRoom = (ws, notifyPeer = true) => {
   }
 
   const roomId = ws.roomId;
+  const leavingClientId = ws.clientId || null;
   const room = rooms.get(roomId);
   ws.roomId = null;
   if (!room) return;
@@ -77,7 +99,12 @@ const leaveRoom = (ws, notifyPeer = true) => {
   console.log(`Client left room ${roomId}. Total in room: ${room.size}`);
 
   if (notifyPeer) {
-    for (const client of room) send(client, { type: 'peer-left' });
+    for (const client of room)
+      send(client, {
+        type: 'peer-left',
+        peerClientId: leavingClientId,
+        explicit,
+      });
   }
 
   if (room.size === 0) rooms.delete(roomId);
@@ -96,7 +123,36 @@ wss.on('connection', (ws) => {
     let data;
     try {
       data = JSON.parse(message);
-    } catch (e) {
+    } catch {
+      return;
+    }
+
+    if (data.type === 'ping') {
+      ws.isAlive = true;
+      send(ws, {
+        type: 'pong',
+        ts: typeof data.ts === 'number' ? data.ts : Date.now(),
+      });
+      return;
+    }
+
+    if (data.type === 'leave-room') {
+      leaveRoom(ws, true, true);
+      return;
+    }
+
+    if (data.type === 'get-ice-servers') {
+      turnCredentialService
+        .getIceServers()
+        .then((result) => {
+          send(ws, { type: 'ice-servers', iceServers: result.iceServers });
+        })
+        .catch(() => {
+          send(ws, {
+            type: 'ice-servers',
+            iceServers: DEFAULT_STUN_ICE_SERVERS,
+          });
+        });
       return;
     }
 
@@ -138,8 +194,13 @@ wss.on('connection', (ws) => {
       room.add(ws);
       rooms.set(roomId, room);
 
+      const existingPeer = [...room].find((client) => client !== ws) || null;
       console.log(`Client joined room ${roomId}. Total in room: ${room.size}`);
-      send(ws, { type: 'room-joined', participantCount: room.size });
+      send(ws, {
+        type: 'room-joined',
+        participantCount: room.size,
+        peerClientId: existingPeer?.clientId || null,
+      });
 
       // A quick signaling reconnect should not tear down healthy peer media. If the
       // media path also failed, the existing peer will start a fresh negotiation.
@@ -150,6 +211,7 @@ wss.on('connection', (ws) => {
               type: replacedDisconnectedClient
                 ? 'peer-reconnected'
                 : 'peer-joined',
+              peerClientId: ws.clientId,
             });
           }
         }
